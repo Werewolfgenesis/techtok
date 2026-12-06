@@ -1,12 +1,34 @@
 import "server-only";
+import { cookies } from "next/headers";
 import { database } from "./db";
-import type { CardAction, Feedback, Source } from "./types";
+import { guestSessionCookie } from "./guest-session";
+import type { CardAction, Feedback, ReactionKind, ReactionResult, Source } from "./types";
+
+function isUuid(value: string | undefined): value is string {
+  return typeof value === "string" && /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(value);
+}
 
 export async function createGuestSession() {
   const { rows } = await database().query<{ id: string }>(
     "INSERT INTO guest_sessions DEFAULT VALUES RETURNING id",
   );
   return rows[0].id;
+}
+
+export async function resolveGuestSession(forceNew = false) {
+  if (!forceNew) {
+    const existing = (await cookies()).get(guestSessionCookie)?.value;
+    if (isUuid(existing) && await hasActiveSession(existing)) return existing;
+  }
+  return createGuestSession();
+}
+
+export async function nextPresentation(sessionId: string) {
+  const { rows } = await database().query<{ next: number }>(
+    "SELECT COALESCE(MAX(presentation), 0) + 1 AS next FROM impressions WHERE session_id = $1",
+    [sessionId],
+  );
+  return Number(rows[0].next);
 }
 
 export async function hasActiveSession(sessionId: string) {
@@ -56,4 +78,34 @@ export async function respond(sessionId: string, impressionId: string, action: C
     FROM stored JOIN target ON target.id = stored.impression_id
   `, [sessionId, impressionId, action.kind, action.kind === "answer" ? action.option : null]);
   return rows[0];
+}
+
+export async function toggleReaction(
+  sessionId: string,
+  versionId: string,
+  kind: ReactionKind,
+  active: boolean,
+) {
+  const { rows } = await database().query<ReactionResult>(`
+    WITH allowed AS (
+      SELECT s.id AS session_id, v.id AS version_id
+      FROM guest_sessions s
+      JOIN card_versions v ON v.id = $2
+      WHERE s.id = $1 AND s.expires_at > now()
+    ), stored AS (
+      INSERT INTO card_reactions (session_id, version_id, kind, active)
+      SELECT session_id, version_id, $3, $4 FROM allowed
+      ON CONFLICT (session_id, version_id, kind)
+      DO UPDATE SET active = EXCLUDED.active, updated_at = now()
+      RETURNING version_id, kind, active
+    )
+    SELECT stored.kind, stored.active,
+      (
+        SELECT COUNT(*)::int FROM card_reactions r
+        WHERE r.version_id = stored.version_id AND r.kind = stored.kind AND r.active
+      ) AS count
+    FROM stored
+  `, [sessionId, versionId, kind, active]);
+  const result = rows[0];
+  return result ? { ...result, count: Number(result.count) } : undefined;
 }

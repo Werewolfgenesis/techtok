@@ -9,6 +9,10 @@ export type Card = {
   question: string;
   options: string[];
   followUpCardId: string | null;
+  likeCount: number;
+  saveCount: number;
+  liked: boolean;
+  saved: boolean;
 };
 
 export type Source = "feed" | "share" | "follow_up";
@@ -21,4 +25,17 @@ export type Feedback = {
   isCorrect: boolean | null;
   correctOption: number;
   explanation: string;
+};
+
+export type ReactionKind = "like" | "save";
+
+export type ReactionResult = {
+  kind: ReactionKind;
+  active: boolean;
+  count: number;
+};
+
+export type TopicSummary = {
+  topic: string;
+  count: number;
 };
