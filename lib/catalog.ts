@@ -1,11 +1,14 @@
 import "server-only";
 import { database } from "./db";
-import type { Card, TopicSummary } from "./types";
+import { loadCandidates, loadFeedContext, loadQueued } from "./profile";
+import { selectFeed } from "./selection";
+import { followUpCardId } from "./follow-up";
+import type { Card, FeedPage, ReactionKind, TopicSummary } from "./types";
 
 const publicColumns = `
   c.id AS "cardId", v.id AS "versionId", v.slug, c.format,
   v.topic, v.title, v.scenario, v.question, v.options,
-  v.follow_up_card_id AS "followUpCardId",
+  ${followUpCardId} AS "followUpCardId",
   counts.like_count AS "likeCount", counts.save_count AS "saveCount",
   mine.liked, mine.saved
 `;
@@ -31,22 +34,35 @@ function present(card: Card): Card {
   return { ...card, likeCount: Number(card.likeCount), saveCount: Number(card.saveCount) };
 }
 
-export async function getFeed(sessionId: string | null, exclude: string[] = [], topic: string | null = null) {
+export async function getFeed(sessionId: string | null, exclude: string[] = [], topic: string | null = null): Promise<FeedPage> {
+  const [candidates, context, queued] = await Promise.all([
+    loadCandidates(sessionId, exclude),
+    loadFeedContext(sessionId),
+    loadQueued(exclude),
+  ]);
+  const selected = selectFeed({
+    sessionId: sessionId ?? "anonymous",
+    candidates,
+    exclude,
+    queued,
+    topic,
+    ...context,
+  });
+  if (!selected.versionIds.length) return { cards: [], suggestion: selected.suggestion };
+  const loaded = await loadCards(sessionId, selected.versionIds);
+  const order = new Map(selected.versionIds.map((id, index) => [id, index]));
+  loaded.sort((a, b) => (order.get(a.versionId) ?? 0) - (order.get(b.versionId) ?? 0));
+  return { cards: loaded, suggestion: null };
+}
+
+async function loadCards(sessionId: string | null, versionIds: string[]) {
   const { rows } = await database().query<Card>(`
     SELECT ${publicColumns}
-    FROM cards c
-    JOIN current_card_versions v ON v.card_id = c.id
+    FROM card_versions v
+    JOIN cards c ON c.id = v.card_id
     ${reactionJoins}
-    WHERE c.feed_position IS NOT NULL AND c.id <> ALL ($2::uuid[])
-      AND ($3::text IS NULL OR v.topic = $3)
-      AND NOT EXISTS (
-        SELECT 1 FROM impressions i
-        JOIN card_versions seen ON seen.id = i.version_id
-        WHERE i.session_id = $1 AND seen.card_id = c.id
-      )
-    ORDER BY c.feed_position
-    LIMIT 3
-  `, [sessionId, exclude, topic]);
+    WHERE v.id = ANY($2::uuid[])
+  `, [sessionId, versionIds]);
   return rows.map(present);
 }
 
@@ -68,13 +84,15 @@ export async function getCurrentCard(cardId: string, sessionId: string | null) {
     JOIN cards c ON c.id = v.card_id
     ${reactionJoins}
     WHERE c.id = $2
+    ORDER BY v.variant
+    LIMIT 1
   `, [sessionId, cardId]);
   return rows[0] ? present(rows[0]) : undefined;
 }
 
 export async function getTopics() {
   const { rows } = await database().query<TopicSummary>(`
-    SELECT v.topic, COUNT(*)::int AS count
+    SELECT v.topic, COUNT(DISTINCT c.id)::int AS count
     FROM cards c
     JOIN current_card_versions v ON v.card_id = c.id
     WHERE c.feed_position IS NOT NULL
@@ -84,19 +102,23 @@ export async function getTopics() {
   return rows.map((topic) => ({ ...topic, count: Number(topic.count) }));
 }
 
-export async function getSavedCards(sessionId: string) {
+export async function getReactionCards(sessionId: string, kind: ReactionKind) {
   const { rows } = await database().query<Card>(`
     SELECT ${publicColumns}
-    FROM card_reactions saved
-    JOIN card_versions v ON v.id = saved.version_id
+    FROM card_reactions picked
+    JOIN card_versions v ON v.id = picked.version_id
     JOIN cards c ON c.id = v.card_id
     ${reactionJoins}
-    WHERE saved.session_id = $1 AND saved.kind = 'save' AND saved.active
+    WHERE picked.session_id = $1 AND picked.kind = $2 AND picked.active
       AND EXISTS (
         SELECT 1 FROM guest_sessions s
         WHERE s.id = $1 AND s.expires_at > now()
       )
-    ORDER BY saved.updated_at DESC
-  `, [sessionId]);
+    ORDER BY picked.updated_at DESC
+  `, [sessionId, kind]);
   return rows.map(present);
+}
+
+export function getSavedCards(sessionId: string) {
+  return getReactionCards(sessionId, "save");
 }

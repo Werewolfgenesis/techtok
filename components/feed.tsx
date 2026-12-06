@@ -1,12 +1,14 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState } from "react";
-import type { Card, Feedback, ReactionKind, ReactionResult, Source, TopicSummary } from "@/lib/types";
+import type { AccountProfile, AuthPending, AuthProvider, Card, Feedback, FeedPage, ReactionKind, ReactionResult, Source, TopicSummary } from "@/lib/types";
 import { guestSessionCookie, guestSessionMaxAge } from "@/lib/guest-session";
+import { browserSupabase } from "@/lib/supabase-browser";
+import { AuthSheet, type AuthPromptKind } from "./auth-sheet";
 import { CardView } from "./card-view";
-import { ChevronDownIcon, ChevronUpIcon, CloseIcon, FeedIcon, TopicsIcon, BookmarkIcon } from "./icons";
+import { ChevronDownIcon, ChevronUpIcon, CloseIcon, FeedIcon, ProfileIcon, TopicsIcon } from "./icons";
 import { message, request } from "./request";
-import { SavedSheet } from "./saved-sheet";
+import { ProfileView } from "./profile-view";
 import { TopicSheet } from "./topic-sheet";
 
 type CardSlide = {
@@ -18,6 +20,9 @@ type CardSlide = {
 };
 
 type Slide = CardSlide | { type: "end"; key: "end" };
+
+const answerPromptCount = 3;
+let reportedAuthError = false;
 
 function feedPath(topic: string | null, exclude: Iterable<string>) {
   const params = new URLSearchParams();
@@ -31,14 +36,22 @@ export function Feed({
   firstCard,
   firstSource,
   sessionId,
+  account,
   initialTopics,
   initialPresentation,
+  authConfigured,
+  appleEnabled,
+  authError = false,
 }: {
   firstCard: Card;
   firstSource: Source;
   sessionId: string;
+  account: AccountProfile | null;
   initialTopics: TopicSummary[];
   initialPresentation: number;
+  authConfigured: boolean;
+  appleEnabled: boolean;
+  authError?: boolean;
 }) {
   const [slides, setSlides] = useState<Slide[]>([{
     type: "card",
@@ -49,17 +62,21 @@ export function Feed({
   }]);
   const [activeIndex, setActiveIndex] = useState(0);
   const [topic, setTopic] = useState<string | null>(null);
+  const [suggestion, setSuggestion] = useState<{ topic: string } | null>(null);
   const [topics, setTopics] = useState(initialTopics);
-  const [sheet, setSheet] = useState<"topics" | "saved" | null>(null);
+  const [sheet, setSheet] = useState<"topics" | "profile" | null>(null);
+  const [profileTab, setProfileTab] = useState<"save" | "like">("save");
   const [savedCards, setSavedCards] = useState<Card[] | null>(null);
-  const [savedCount, setSavedCount] = useState(0);
-  const [savedLoading, setSavedLoading] = useState(false);
-  const [savedError, setSavedError] = useState<string | null>(null);
+  const [likedCards, setLikedCards] = useState<Card[] | null>(null);
+  const [profileLoading, setProfileLoading] = useState(false);
+  const [profileError, setProfileError] = useState<string | null>(null);
   const [preview, setPreview] = useState<CardSlide | null>(null);
   const [feedbackByVersion, setFeedbackByVersion] = useState<Record<string, Feedback>>({});
   const [openingId, setOpeningId] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
   const [toast, setToast] = useState<{ text: string; url?: string; retry?: boolean } | null>(null);
+  const [authPrompt, setAuthPrompt] = useState<AuthPromptKind | null>(null);
+  const [authPending, setAuthPending] = useState<AuthPending | null>(null);
   const scroller = useRef<HTMLDivElement>(null);
   const previewRoot = useRef<HTMLDivElement>(null);
   const slidesRef = useRef(slides);
@@ -72,8 +89,13 @@ export function Feed({
   const savedEpoch = useRef(0);
   const pendingScroll = useRef<{ index: number; smooth: boolean } | null>(null);
   const toastTimer = useRef<number | null>(null);
+  const answers = useRef(new Set<string>());
+  const authPromptRef = useRef(authPrompt);
+  const pendingFeedCard = useRef<Card | null>(null);
+  const returnCard = useRef<Card | null>(null);
   slidesRef.current = slides;
   activeRef.current = activeIndex;
+  authPromptRef.current = authPrompt;
 
   const showToast = useCallback((text: string, extra?: { url?: string; retry?: boolean }) => {
     setToast({ text, ...extra });
@@ -81,28 +103,79 @@ export function Feed({
     if (!extra?.url && !extra?.retry) toastTimer.current = window.setTimeout(() => setToast(null), 2800);
   }, []);
 
-  const refreshSaved = useCallback(() => {
+  const refreshProfile = useCallback(() => {
     const epoch = ++savedEpoch.current;
-    setSavedLoading(true);
-    return request<{ cards: Card[] }>(sessionId, "/api/saved")
-      .then(({ cards }) => {
+    setProfileLoading(true);
+    return request<{ saved: Card[]; liked: Card[] }>(sessionId, "/api/profile")
+      .then(({ saved, liked }) => {
         if (epoch !== savedEpoch.current) return;
-        setSavedCards(cards);
-        setSavedCount(cards.length);
-        setSavedError(null);
+        setSavedCards(saved);
+        setLikedCards(liked);
+        setProfileError(null);
       })
       .catch((cause) => {
-        if (epoch === savedEpoch.current) setSavedError(message(cause));
+        if (epoch === savedEpoch.current) setProfileError(message(cause));
       })
       .finally(() => {
-        if (epoch === savedEpoch.current) setSavedLoading(false);
+        if (epoch === savedEpoch.current) setProfileLoading(false);
       });
   }, [sessionId]);
 
   useEffect(() => {
     document.cookie = `${guestSessionCookie}=${sessionId}; Path=/; Max-Age=${guestSessionMaxAge}; SameSite=Lax`;
-    void refreshSaved();
-  }, [sessionId, refreshSaved]);
+    void refreshProfile();
+  }, [sessionId, refreshProfile]);
+
+  useEffect(() => {
+    if (!authError || reportedAuthError) return;
+    reportedAuthError = true;
+    showToast("Входът не успя. Опитай отново.");
+    const url = new URL(window.location.href);
+    if (!url.searchParams.has("auth")) return;
+    url.searchParams.delete("auth");
+    window.history.replaceState(null, "", `${url.pathname}${url.search}${url.hash}`);
+  }, [authError, showToast]);
+
+  useEffect(() => {
+    const raw = window.sessionStorage.getItem("techtok-return");
+    if (!raw) return;
+    let stored: { pathname?: string; cardId?: string };
+    try {
+      stored = JSON.parse(raw) as { pathname?: string; cardId?: string };
+    } catch {
+      window.sessionStorage.removeItem("techtok-return");
+      return;
+    }
+    if (stored.pathname !== window.location.pathname || !stored.cardId || stored.cardId === firstCard.cardId) {
+      window.sessionStorage.removeItem("techtok-return");
+      return;
+    }
+    const cardId = stored.cardId;
+    let ignore = false;
+    void request<{ card: Card }>(sessionId, `/api/cards/${cardId}`)
+      .then(({ card }) => {
+        if (ignore) return;
+        window.sessionStorage.removeItem("techtok-return");
+        setSlides((current) => {
+          if (current.some((slide) => slide.type === "card" && slide.card.cardId === card.cardId)) return current;
+          const presentation = nextPresentation.current++;
+          const slide: CardSlide = {
+            type: "card",
+            key: `return-${card.versionId}-${presentation}`,
+            card,
+            source: "feed",
+            presentation,
+          };
+          return [slide, ...current];
+        });
+        pendingScroll.current = { index: 0, smooth: false };
+        setActiveIndex(0);
+      })
+      .catch(() => {});
+    return () => {
+      ignore = true;
+    };
+  }, [firstCard.cardId, sessionId]);
 
   useEffect(() => {
     const root = scroller.current;
@@ -150,13 +223,15 @@ export function Feed({
     const epoch = feedEpoch.current;
     let ignore = false;
 
-    void request<{ cards: Card[] }>(sessionId, feedPath(topic, exclude))
-      .then(({ cards: nextCards }) => {
+    void request<FeedPage>(sessionId, feedPath(topic, exclude))
+      .then(({ cards: nextCards, suggestion: nextSuggestion }) => {
         if (ignore || epoch !== feedEpoch.current) return;
         if (!nextCards.length) {
+          setSuggestion(nextSuggestion);
           setSlides((current) => current.some((slide) => slide.type === "end") ? current : [...current, { type: "end", key: "end" }]);
           return;
         }
+        setSuggestion(null);
         const owned = new Set(slidesRef.current.flatMap((slide) => slide.type === "card" ? [slide.card.cardId] : []));
         const additions = nextCards.filter((card) => !owned.has(card.cardId)).map((card) => toSlide(card, "feed"));
         if (!additions.length) return;
@@ -200,6 +275,12 @@ export function Feed({
   function selectTopic(nextTopic: string | null, force = false) {
     setSheet(null);
     if (!force && nextTopic === topic) return;
+    if (nextTopic && nextTopic !== topic) {
+      void request(sessionId, "/api/topics/choice", {
+        method: "POST",
+        body: JSON.stringify({ topic: nextTopic }),
+      }).catch(() => {});
+    }
     const epoch = ++feedEpoch.current;
     fetchedKey.current = null;
     setTopic(nextTopic);
@@ -207,9 +288,10 @@ export function Feed({
     setSlides([]);
     setActiveIndex(0);
     pendingScroll.current = { index: 0, smooth: false };
-    void request<{ cards: Card[] }>(sessionId, feedPath(nextTopic, seenRef.current))
-      .then(({ cards }) => {
+    void request<FeedPage>(sessionId, feedPath(nextTopic, seenRef.current))
+      .then(({ cards, suggestion: nextSuggestion }) => {
         if (epoch !== feedEpoch.current) return;
+        setSuggestion(cards.length ? null : nextSuggestion);
         setSlides(cards.length ? cards.map((card) => toSlide(card, "feed")) : [{ type: "end", key: "end" }]);
       })
       .catch((cause) => {
@@ -222,12 +304,93 @@ export function Feed({
       });
   }
 
+  function openAuthPrompt(kind: "save" | "feed", card: Card) {
+    if (account) return;
+    const key = kind === "save" ? "techtok-save-hint" : "techtok-feed-hint";
+    if (window.sessionStorage.getItem(key)) return;
+    if (authPromptRef.current) {
+      if (kind === "feed") pendingFeedCard.current = card;
+      return;
+    }
+    window.sessionStorage.setItem(key, "1");
+    returnCard.current = card;
+    setSheet(null);
+    setAuthPrompt(kind);
+  }
+
+  function closeAuthPrompt() {
+    const pending = pendingFeedCard.current;
+    pendingFeedCard.current = null;
+    setAuthPrompt(null);
+    if (pending && !account && !window.sessionStorage.getItem("techtok-feed-hint")) {
+      window.sessionStorage.setItem("techtok-feed-hint", "1");
+      returnCard.current = pending;
+      setAuthPrompt("feed");
+    }
+  }
+
+  function noteAnswer(card: Card) {
+    if (account || answers.current.has(card.versionId)) return;
+    answers.current.add(card.versionId);
+    if (answers.current.size >= answerPromptCount) openAuthPrompt("feed", card);
+  }
+
+  function rememberReturn() {
+    const slide = slidesRef.current[activeRef.current];
+    const card = returnCard.current ?? (slide?.type === "card" ? slide.card : null);
+    if (!card) return;
+    window.sessionStorage.setItem("techtok-return", JSON.stringify({
+      pathname: window.location.pathname,
+      versionId: card.versionId,
+      cardId: card.cardId,
+    }));
+  }
+
+  async function continueWith(provider: AuthProvider) {
+    if (provider === "apple" && !appleEnabled) return;
+    if (!authConfigured) {
+      showToast("Входът още не е настроен.");
+      return;
+    }
+    const supabase = browserSupabase();
+    if (!supabase) {
+      showToast("Входът още не е настроен.");
+      return;
+    }
+    rememberReturn();
+    setAuthPending(provider);
+    const redirectTo = `${window.location.origin}/auth/callback?next=${encodeURIComponent(window.location.pathname)}`;
+    const { error } = await supabase.auth.signInWithOAuth({ provider, options: { redirectTo } });
+    if (error) {
+      setAuthPending(null);
+      showToast("Входът не успя. Опитай отново.");
+    }
+  }
+
   function patchCard(versionId: string, recipe: (card: Card) => Card) {
     setSlides((current) => current.map((slide) => slide.type === "card" && slide.card.versionId === versionId
       ? { ...slide, card: recipe(slide.card) }
       : slide));
     setPreview((current) => current && current.card.versionId === versionId ? { ...current, card: recipe(current.card) } : current);
     setSavedCards((current) => current?.map((card) => card.versionId === versionId ? recipe(card) : card) ?? current);
+    setLikedCards((current) => current?.map((card) => card.versionId === versionId ? recipe(card) : card) ?? current);
+  }
+
+  function rememberCollection(kind: ReactionKind, card: Card, active: boolean, count: number) {
+    savedEpoch.current += 1;
+    const update = (current: Card[] | null) => {
+      const list = current ?? [];
+      if (!active) return list.filter((item) => item.versionId !== card.versionId);
+      const nextCard = kind === "like"
+        ? { ...card, liked: true, likeCount: count }
+        : { ...card, saved: true, saveCount: count };
+      if (list.some((item) => item.versionId === card.versionId)) {
+        return list.map((item) => item.versionId === card.versionId ? nextCard : item);
+      }
+      return [nextCard, ...list];
+    };
+    if (kind === "save") setSavedCards(update);
+    else setLikedCards(update);
   }
 
   async function toggleReaction(card: Card, kind: ReactionKind) {
@@ -238,20 +401,15 @@ export function Feed({
     patchCard(card.versionId, (current) => kind === "like"
       ? { ...current, liked: next, likeCount: Math.max(0, current.likeCount + (current.liked === next ? 0 : next ? 1 : -1)) }
       : { ...current, saved: next, saveCount: Math.max(0, current.saveCount + (current.saved === next ? 0 : next ? 1 : -1)) });
-    if (kind === "save") {
-      savedEpoch.current += 1;
-      setSavedCount((count) => Math.max(0, count + (card.saved === next ? 0 : next ? 1 : -1)));
-      setSavedCards((current) => {
-        if (!current) return current;
-        if (!next) return current.filter((item) => item.versionId !== card.versionId);
-        if (current.some((item) => item.versionId === card.versionId)) return current;
-        return [{ ...card, saved: true, saveCount: card.saveCount + (card.saved ? 0 : 1) }, ...current];
-      });
-      if (next && !card.saved && !window.sessionStorage.getItem("techtok-save-hint")) {
-        window.sessionStorage.setItem("techtok-save-hint", "1");
-        showToast("Запазено за тази сесия.");
-      }
-    }
+    rememberCollection(
+      kind,
+      card,
+      next,
+      kind === "like"
+        ? Math.max(0, card.likeCount + (card.liked === next ? 0 : next ? 1 : -1))
+        : Math.max(0, card.saveCount + (card.saved === next ? 0 : next ? 1 : -1)),
+    );
+    const promptSave = kind === "save" && next && !card.saved;
     try {
       const result = await request<ReactionResult>(sessionId, "/api/reactions", {
         method: "POST",
@@ -260,12 +418,11 @@ export function Feed({
       patchCard(card.versionId, (current) => kind === "like"
         ? { ...current, liked: result.active, likeCount: result.count }
         : { ...current, saved: result.active, saveCount: result.count });
-      if (kind === "save" && !result.active) {
-        setSavedCards((current) => current?.filter((item) => item.versionId !== card.versionId) ?? current);
-      }
+      if (promptSave && result.active) openAuthPrompt("save", card);
+      void refreshProfile();
     } catch (cause) {
       patchCard(card.versionId, () => card);
-      if (kind === "save") void refreshSaved();
+      void refreshProfile();
       showToast(message(cause));
     } finally {
       locks.current.delete(key);
@@ -300,11 +457,19 @@ export function Feed({
     }
   }
 
+  function recordShare(card: Card) {
+    void request(sessionId, "/api/shares", {
+      method: "POST",
+      body: JSON.stringify({ versionId: card.versionId }),
+    }).catch(() => {});
+  }
+
   async function share(card: Card) {
     const url = new URL(`/c/${card.slug}`, window.location.origin).href;
     if (navigator.share) {
       try {
         await navigator.share({ title: `TechTok · ${card.title}`, url });
+        recordShare(card);
         return;
       } catch (cause) {
         if (cause instanceof DOMException && cause.name === "AbortError") return;
@@ -313,6 +478,7 @@ export function Feed({
     try {
       await navigator.clipboard.writeText(url);
       showToast("Връзката е копирана.");
+      recordShare(card);
     } catch {
       showToast("Копирай връзката.", { url });
     }
@@ -344,7 +510,8 @@ export function Feed({
     function onKey(event: KeyboardEvent) {
       if (event.target instanceof HTMLElement && event.target.closest("input, textarea")) return;
       if (event.key === "Escape") {
-        if (preview) setPreview(null);
+        if (authPrompt) closeAuthPrompt();
+        else if (preview) setPreview(null);
         else if (sheet) setSheet(null);
         else if (toast) setToast(null);
         return;
@@ -360,7 +527,7 @@ export function Feed({
     }
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [preview, sheet, toast]);
+  }, [authPrompt, preview, sheet, toast]);
 
   function retryFeed() {
     fetchedKey.current = null;
@@ -374,17 +541,26 @@ export function Feed({
 
   const topicLabel = topic ?? "Теми";
   const homeActive = !topic && sheet === null;
-  const topicsActive = sheet === "topics" || (topic !== null && sheet !== "saved");
+  const topicsActive = sheet === "topics" || (topic !== null && sheet !== "profile");
 
   return (
     <div className="app-frame">
       <div className="phone">
-        <div className="scroller" ref={scroller} aria-hidden={sheet !== null || preview !== null}>
+        <div className="scroller" ref={scroller} aria-hidden={sheet !== null || preview !== null || authPrompt !== null}>
           {slides.map((slide, index) => slide.type === "end" ? (
             <section className="snap end-slide" data-index={index} key="end">
               <h1 tabIndex={-1}>{topic ? "Няма повече карти по темата" : "Стигна края на лентата"}</h1>
               <p>{topic ? `Видя наличните карти за „${topic}“.` : "Видя всички карти в тази сесия."}</p>
-              {topic && <button className="restart" type="button" onClick={() => selectTopic(null)}>Към всички теми</button>}
+              {topic && suggestion && (
+                <button className="restart" type="button" onClick={() => selectTopic(suggestion.topic)}>
+                  Продължи с {suggestion.topic}
+                </button>
+              )}
+              {topic && (
+                <button className={suggestion ? "restart ghost" : "restart"} type="button" onClick={() => selectTopic(null)}>
+                  Към всички теми
+                </button>
+              )}
               <a className="restart ghost" href="/?new=1">Започни нова сесия</a>
             </section>
           ) : (
@@ -398,7 +574,10 @@ export function Feed({
                 feedback={feedbackByVersion[slide.card.versionId] ?? null}
                 trackImpression
                 openingFollowUp={openingId === slide.card.followUpCardId}
-                onFeedback={(feedback) => setFeedbackByVersion((current) => ({ ...current, [slide.card.versionId]: feedback }))}
+                onFeedback={(feedback) => {
+                  setFeedbackByVersion((current) => ({ ...current, [slide.card.versionId]: feedback }));
+                  if (feedback.kind === "answer") noteAnswer(slide.card);
+                }}
                 onLike={() => void toggleReaction(slide.card, "like")}
                 onSave={() => void toggleReaction(slide.card, "save")}
                 onShare={() => void share(slide.card)}
@@ -427,10 +606,9 @@ export function Feed({
             <TopicsIcon />
             <span>Теми</span>
           </button>
-          <button className={`dock-button${sheet === "saved" ? " active" : ""}`} type="button" onClick={() => { setPreview(null); if (sheet === "saved") { setSheet(null); return; } setSheet("saved"); void refreshSaved(); }}>
-            <BookmarkIcon size={22} filled={sheet === "saved"} />
-            <span>Запазени</span>
-            {savedCount > 0 && <span className="dock-count">{savedCount}</span>}
+          <button className={`dock-button${sheet === "profile" ? " active" : ""}`} type="button" onClick={() => { setPreview(null); setSheet("profile"); void refreshProfile(); }}>
+            <ProfileIcon />
+            <span>Профил</span>
           </button>
         </nav>
 
@@ -444,14 +622,29 @@ export function Feed({
         )}
 
         <TopicSheet open={sheet === "topics"} topics={topics} active={topic} onClose={() => setSheet(null)} onSelect={selectTopic} />
-        <SavedSheet
-          open={sheet === "saved"}
-          cards={savedCards}
-          loading={savedLoading}
-          error={savedError}
-          onClose={() => setSheet(null)}
+        <ProfileView
+          open={sheet === "profile"}
+          account={account}
+          saved={savedCards}
+          liked={likedCards}
+          tab={profileTab}
+          loading={profileLoading}
+          error={profileError}
+          onTab={setProfileTab}
           onOpen={openSavedCard}
-          onUnsave={(card) => void toggleReaction(card, "save")}
+          onRemove={(card, kind) => void toggleReaction(card, kind)}
+          onAuth={(mode) => setAuthPrompt(mode)}
+          onBrowseFeed={() => setSheet(null)}
+        />
+
+        <AuthSheet
+          prompt={authPrompt}
+          appleEnabled={appleEnabled}
+          pending={authPending}
+          onClose={closeAuthPrompt}
+          onContinue={(provider) => void continueWith(provider)}
+          onPending={setAuthPending}
+          onRememberReturn={rememberReturn}
         />
 
         {preview && (
@@ -468,7 +661,10 @@ export function Feed({
               feedback={feedbackByVersion[preview.card.versionId] ?? null}
               trackImpression
               openingFollowUp={openingId === preview.card.followUpCardId}
-              onFeedback={(feedback) => setFeedbackByVersion((current) => ({ ...current, [preview.card.versionId]: feedback }))}
+              onFeedback={(feedback) => {
+                setFeedbackByVersion((current) => ({ ...current, [preview.card.versionId]: feedback }));
+                if (feedback.kind === "answer") noteAnswer(preview.card);
+              }}
               onLike={() => void toggleReaction(preview.card, "like")}
               onSave={() => void toggleReaction(preview.card, "save")}
               onShare={() => void share(preview.card)}

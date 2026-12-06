@@ -14,5 +14,5 @@ export async function GET(request: Request) {
   if (topic !== null && (topic.length < 1 || topic.length > 80)) {
     return json({ error: "Невалидна тема." }, 400);
   }
-  return json({ cards: await getFeed(sessionId, exclude, topic) });
+  return json(await getFeed(sessionId, exclude, topic));
 }

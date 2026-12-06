@@ -8,11 +8,12 @@ Mobile-first PWA за кратки технически въпроси и биз
 
 ```sh
 cp .env.example .env.local
-docker compose up -d --wait db
 npm ci
-npm run db:migrate && npm run db:seed
-npm run dev
+npm run db:seed
+npm run app
 ```
+
+`npm run app` вдига Postgres, пуска миграциите и стартира сайта заедно с worker-а за фоново попълване. Ctrl+C спира сайта и worker-а. Базата остава пусната. Първото `db:seed` зарежда каталога. Повторен seed изчиства локалните взаимодействия.
 
 Отвори [http://localhost:3000](http://localhost:3000). За проверка на инсталацията на реален телефон използвай HTTPS адрес, достъпен от устройството. В iOS отвори менюто за споделяне в Safari и избери „Add to Home Screen“ и „Open as Web App“. В Android използвай менюто на Chrome за добавяне на началния екран или инсталиране.
 

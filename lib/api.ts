@@ -1,4 +1,5 @@
 import "server-only";
+import { accountSessionId } from "./accounts";
 import { hasActiveSession } from "./activity";
 
 export function isUuid(value: unknown): value is string {
@@ -6,6 +7,8 @@ export function isUuid(value: unknown): value is string {
 }
 
 export async function activeSession(request: Request) {
+  const accountSession = await accountSessionId();
+  if (accountSession) return accountSession;
   const bearer = request.headers.get("authorization")?.match(/^Bearer (.+)$/i)?.[1];
   return isUuid(bearer) && await hasActiveSession(bearer) ? bearer : null;
 }

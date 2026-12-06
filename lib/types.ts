@@ -39,3 +39,17 @@ export type TopicSummary = {
   topic: string;
   count: number;
 };
+
+export type FeedPage = {
+  cards: Card[];
+  suggestion: { topic: string } | null;
+};
+
+export type AccountProfile = {
+  displayName: string | null;
+  avatarUrl: string | null;
+  email: string | null;
+};
+
+export type AuthProvider = "google" | "apple";
+export type AuthPending = AuthProvider | "email";
