@@ -53,3 +53,34 @@ export type AccountProfile = {
 
 export type AuthProvider = "google" | "apple";
 export type AuthPending = AuthProvider | "email";
+
+export type LevelName = "Начинаещ" | "Junior" | "Mid" | "Senior";
+
+export type ShownLevel =
+  | { kind: "level"; label: LevelName }
+  | { kind: "calibrating"; remaining: number };
+
+export type TopicLevel = {
+  topic: string;
+  level: ShownLevel;
+  answered: number;
+  correct: number;
+};
+
+export type ProfileLevels = {
+  overall: ShownLevel;
+  topics: TopicLevel[];
+};
+
+export type DifficultyTotals = {
+  answered: number;
+  correct: number;
+};
+
+export type ProfileStats = {
+  answered: number;
+  correct: number;
+  streak: number;
+  bestStreak: number;
+  byDifficulty: Record<"light" | "moderate" | "challenging", DifficultyTotals>;
+};

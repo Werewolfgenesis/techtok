@@ -2,6 +2,10 @@ import "server-only";
 import { database } from "./db";
 import {
   isDifficulty,
+  sofiaToday,
+  streakFrom,
+  summarizeStats,
+  type AnswerBucket,
   type FeedCandidate,
   type FeedImpression,
   type FeedSignal,
@@ -73,6 +77,50 @@ export async function loadQueued(exclude: string[]) {
   return rows.filter((row): row is { cardId: string; format: Format } => isFormat(row.format));
 }
 
+export async function loadSkills(sessionId: string) {
+  const { rows } = await database().query<{ topic: string; rating: number; observations: number }>(`
+    SELECT topic, rating, observations FROM topic_skill WHERE session_id = $1
+  `, [sessionId]);
+  const skills: Record<string, SkillState> = {};
+  for (const row of rows) {
+    skills[row.topic] = { rating: Number(row.rating), observations: Number(row.observations) };
+  }
+  return skills;
+}
+
+export async function loadStats(sessionId: string) {
+  const [groups, days] = await Promise.all([
+    database().query<{ topic: string; difficulty: string; answered: number; correct: number }>(`
+      SELECT v.topic, v.difficulty,
+        COUNT(*)::int AS answered,
+        COUNT(*) FILTER (WHERE r.is_correct)::int AS correct
+      FROM responses r
+      JOIN impressions i ON i.id = r.impression_id
+      JOIN card_versions v ON v.id = i.version_id
+      WHERE i.session_id = $1 AND r.kind = 'answer'
+      GROUP BY v.topic, v.difficulty
+    `, [sessionId]),
+    database().query<{ day: string }>(`
+      SELECT DISTINCT to_char(r.responded_at AT TIME ZONE 'Europe/Sofia', 'YYYY-MM-DD') AS day
+      FROM responses r
+      JOIN impressions i ON i.id = r.impression_id
+      WHERE i.session_id = $1 AND r.kind = 'answer'
+    `, [sessionId]),
+  ]);
+  const rows: AnswerBucket[] = [];
+  for (const row of groups.rows) {
+    if (!isDifficulty(row.difficulty)) continue;
+    rows.push({
+      topic: row.topic,
+      difficulty: row.difficulty,
+      answered: Number(row.answered),
+      correct: Number(row.correct),
+    });
+  }
+  const summary = summarizeStats(rows);
+  return { ...summary, ...streakFrom(days.rows.map((row) => row.day), sofiaToday()) };
+}
+
 export async function loadFeedContext(sessionId: string | null): Promise<FeedContext> {
   if (!sessionId) return emptyContext;
   const [seen, signals, choices, skills, boost] = await Promise.all([
@@ -133,9 +181,7 @@ export async function loadFeedContext(sessionId: string | null): Promise<FeedCon
     database().query<{ topic: string }>(`
       SELECT topic FROM topic_choices WHERE session_id = $1
     `, [sessionId]),
-    database().query<{ topic: string; rating: number; observations: number }>(`
-      SELECT topic, rating, observations FROM topic_skill WHERE session_id = $1
-    `, [sessionId]),
+    loadSkills(sessionId),
     database().query<{ topic: string; feedCardsAfter: number }>(`
       WITH signals AS (
         SELECT v.topic, r.updated_at AS at
@@ -183,17 +229,12 @@ export async function loadFeedContext(sessionId: string | null): Promise<FeedCon
     });
   }
 
-  const skillRows: Record<string, SkillState> = {};
-  for (const row of skills.rows) {
-    skillRows[row.topic] = { rating: Number(row.rating), observations: Number(row.observations) };
-  }
-
   const latest = boost.rows[0];
   return {
     seenFeed,
     signals: feedSignals,
     topicChoices: choices.rows,
-    skills: skillRows,
+    skills,
     boost: latest ? { topic: latest.topic, feedCardsAfter: Number(latest.feedCardsAfter) } : null,
   };
 }

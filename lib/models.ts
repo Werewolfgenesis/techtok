@@ -16,25 +16,56 @@ export function hasModelKey() {
   return Boolean(process.env.GEMINI_API_KEY);
 }
 
+export type ModelUsage = {
+  inputTokens: number;
+  outputTokens: number;
+};
+
+export type ModelPart =
+  | { text: string }
+  | { inlineData: { mimeType: string; data: string } };
+
 export function modelNames() {
+  const flash = process.env.GEMINI_GENERATOR_MODEL || "gemini-3.8-flash";
   return {
-    generator: process.env.GEMINI_GENERATOR_MODEL || "gemini-3.8-flash",
-    reviewer: process.env.GEMINI_REVIEWER_MODEL || "gemini-3.8-flash",
+    generator: flash,
+    reviewer: process.env.GEMINI_REVIEWER_MODEL || flash,
     embedding: process.env.GEMINI_EMBEDDING_MODEL || "gemini-embedding-001",
+    interviewer: process.env.GEMINI_INTERVIEW_MODEL || flash,
+    feedback: process.env.GEMINI_FEEDBACK_MODEL || flash,
+    transcribe: process.env.GEMINI_TRANSCRIBE_MODEL || flash,
   };
 }
 
 export async function completeJson(model: string, prompt: string, temperature: number) {
+  const { json } = await completeChat(model, [{ role: "user", parts: [{ text: prompt }] }], temperature);
+  return json;
+}
+
+export async function completeChat(
+  model: string,
+  contents: { role: "user" | "model"; parts: ModelPart[] }[],
+  temperature: number,
+) {
   const body = await post(`models/${model}:generateContent`, {
-    contents: [{ role: "user", parts: [{ text: prompt }] }],
+    contents: contents.map(toGemini),
     generationConfig: { temperature, responseMimeType: "application/json" },
   });
-  const blocked = body.promptFeedback?.blockReason;
-  if (blocked) throw new ModelRequestError(`Моделът отказа заявката (${blocked}).`, false);
-  const parts = body.candidates?.[0]?.content?.parts ?? [];
-  const text = parts.filter((part) => !part.thought && part.text).map((part) => part.text).join("");
-  if (!text.trim()) throw new ModelRequestError("Моделът върна празен отговор.", false);
-  return readJson(text);
+  return { json: readJson(candidateText(body)), usage: usageFrom(body) };
+}
+
+export async function transcribeAudio(model: string, audio: { mimeType: string; data: string }) {
+  const body = await post(`models/${model}:generateContent`, {
+    contents: [{
+      role: "user",
+      parts: [
+        { text: "Транскрибирай речта. Запази езика на говорещия. Върни само казаното, без коментар." },
+        { inline_data: { mime_type: audio.mimeType, data: audio.data } },
+      ],
+    }],
+    generationConfig: { temperature: 0 },
+  });
+  return { text: candidateText(body).trim(), usage: usageFrom(body) };
 }
 
 export async function embedText(text: string) {
@@ -93,5 +124,33 @@ type GeminiBody = {
   candidates?: { content?: { parts?: { text?: string; thought?: boolean }[] } }[];
   promptFeedback?: { blockReason?: string };
   embedding?: { values?: number[] };
+  usageMetadata?: { promptTokenCount?: number; candidatesTokenCount?: number };
   error?: { message?: string };
 };
+
+function toGemini(content: { role: "user" | "model"; parts: ModelPart[] }) {
+  return {
+    role: content.role,
+    parts: content.parts.map((part) => (
+      "text" in part
+        ? { text: part.text }
+        : { inline_data: { mime_type: part.inlineData.mimeType, data: part.inlineData.data } }
+    )),
+  };
+}
+
+function candidateText(body: GeminiBody) {
+  const blocked = body.promptFeedback?.blockReason;
+  if (blocked) throw new ModelRequestError(`Моделът отказа заявката (${blocked}).`, false);
+  const parts = body.candidates?.[0]?.content?.parts ?? [];
+  const text = parts.filter((part) => !part.thought && part.text).map((part) => part.text).join("");
+  if (!text.trim()) throw new ModelRequestError("Моделът върна празен отговор.", false);
+  return text;
+}
+
+function usageFrom(body: GeminiBody): ModelUsage {
+  return {
+    inputTokens: body.usageMetadata?.promptTokenCount ?? 0,
+    outputTokens: body.usageMetadata?.candidatesTokenCount ?? 0,
+  };
+}

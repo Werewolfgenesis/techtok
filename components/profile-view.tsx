@@ -1,7 +1,7 @@
 "use client";
 
 import { useEffect, useRef, type CSSProperties } from "react";
-import type { AccountProfile, Card, ReactionKind } from "@/lib/types";
+import type { AccountProfile, Card, ProfileLevels, ProfileStats, ReactionKind, TopicLevel } from "@/lib/types";
 import type { AuthMode } from "./auth-methods";
 import { topicHue } from "./card-view";
 import { BookmarkIcon, HeartIcon, LogOutIcon, ProfileIcon } from "./icons";
@@ -13,6 +13,32 @@ function initialOf(name: string | null) {
 
 function looksLikeEmail(value: string) {
   return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(value);
+}
+
+const DIFFICULTIES = ["light", "moderate", "challenging"] as const;
+
+const DIFFICULTY_LABEL = {
+  light: "Леки",
+  moderate: "Умерени",
+  challenging: "Предизвикателни",
+} as const;
+
+function answerWord(count: number) {
+  return count === 1 ? "отговор" : "отговора";
+}
+
+function percent(correct: number, answered: number) {
+  if (answered <= 0) return "—";
+  return `${Math.round((correct / answered) * 100)}%`;
+}
+
+function topicMeta(topic: TopicLevel) {
+  if (topic.level.kind === "calibrating") {
+    return `Калибриране · още ${topic.level.remaining} ${answerWord(topic.level.remaining)}`;
+  }
+  const count = `${topic.answered} ${answerWord(topic.answered)}`;
+  if (topic.answered <= 0) return `${topic.level.label} · ${count}`;
+  return `${topic.level.label} · ${count} · ${percent(topic.correct, topic.answered)}`;
 }
 
 function accountHeading(account: AccountProfile) {
@@ -29,6 +55,8 @@ export function ProfileView({
   account,
   saved,
   liked,
+  levels,
+  stats,
   tab,
   loading,
   error,
@@ -42,6 +70,8 @@ export function ProfileView({
   account: AccountProfile | null;
   saved: Card[] | null;
   liked: Card[] | null;
+  levels: ProfileLevels | null;
+  stats: ProfileStats | null;
   tab: "save" | "like";
   loading: boolean;
   error: string | null;
@@ -110,6 +140,17 @@ export function ProfileView({
             <span className="profile-badge">Временна сесия</span>
           )}
 
+          {levels && (
+            <p className="profile-level">
+              <strong className={levels.overall.kind === "level" ? "is-level" : undefined}>
+                {levels.overall.kind === "level"
+                  ? levels.overall.label
+                  : `Калибриране · още ${levels.overall.remaining} ${answerWord(levels.overall.remaining)}`}
+              </strong>
+              {levels.overall.kind === "level" && <span>общо ниво</span>}
+            </p>
+          )}
+
           <div className="profile-stats">
             <button
               type="button"
@@ -129,6 +170,38 @@ export function ProfileView({
               <span>харесвания</span>
             </button>
           </div>
+
+          {stats && stats.answered === 0 && (
+            <p className="profile-progress-empty">
+              Отговори на няколко въпроса от лентата, за да видим нивото ти.
+            </p>
+          )}
+
+          {stats && stats.answered > 0 && (
+            <>
+              <div className="profile-meters">
+                <div className="profile-meter">
+                  <strong>{percent(stats.correct, stats.answered)}</strong>
+                  <span>точност</span>
+                </div>
+                <span className="profile-stat-divider" aria-hidden="true" />
+                <div className="profile-meter">
+                  <strong>{stats.streak}</strong>
+                  <span>{stats.bestStreak > stats.streak ? `серия · рекорд ${stats.bestStreak}` : "серия"}</span>
+                </div>
+              </div>
+              <div className="profile-difficulty">
+                {DIFFICULTIES.map((difficulty) => (
+                  <div key={difficulty}>
+                    <strong>
+                      {stats.byDifficulty[difficulty].correct}/{stats.byDifficulty[difficulty].answered}
+                    </strong>
+                    <span>{DIFFICULTY_LABEL[difficulty]}</span>
+                  </div>
+                ))}
+              </div>
+            </>
+          )}
         </header>
 
         {!account && (
@@ -160,6 +233,27 @@ export function ProfileView({
               </button>
             </div>
           </div>
+        )}
+
+        {levels && stats && stats.answered > 0 && levels.topics.length > 0 && (
+          <section className="profile-topics" aria-labelledby="profile-topics-title">
+            <h2 id="profile-topics-title">Ниво по теми</h2>
+            <ul className="profile-topic-list">
+              {levels.topics.map((topic) => (
+                <li
+                  key={topic.topic}
+                  className="profile-topic"
+                  style={{ "--hue": topicHue(topic.topic) } as CSSProperties}
+                >
+                  <span className="profile-topic-name">
+                    <span className="saved-dot" aria-hidden="true" />
+                    {topic.topic}
+                  </span>
+                  <span className="profile-topic-meta">{topicMeta(topic)}</span>
+                </li>
+              ))}
+            </ul>
+          </section>
         )}
 
         <div className="profile-tabs" role="tablist" aria-label="Колекция">

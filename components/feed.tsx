@@ -1,7 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState } from "react";
-import type { AccountProfile, AuthPending, AuthProvider, Card, Feedback, FeedPage, ReactionKind, ReactionResult, Source, TopicSummary } from "@/lib/types";
+import type { AccountProfile, AuthPending, AuthProvider, Card, Feedback, FeedPage, ProfileLevels, ProfileStats, ReactionKind, ReactionResult, Source, TopicSummary } from "@/lib/types";
 import { guestSessionCookie, guestSessionMaxAge } from "@/lib/guest-session";
 import { browserSupabase } from "@/lib/supabase-browser";
 import { AuthSheet, type AuthPromptKind } from "./auth-sheet";
@@ -68,6 +68,8 @@ export function Feed({
   const [profileTab, setProfileTab] = useState<"save" | "like">("save");
   const [savedCards, setSavedCards] = useState<Card[] | null>(null);
   const [likedCards, setLikedCards] = useState<Card[] | null>(null);
+  const [levels, setLevels] = useState<ProfileLevels | null>(null);
+  const [stats, setStats] = useState<ProfileStats | null>(null);
   const [profileLoading, setProfileLoading] = useState(false);
   const [profileError, setProfileError] = useState<string | null>(null);
   const [preview, setPreview] = useState<CardSlide | null>(null);
@@ -106,11 +108,13 @@ export function Feed({
   const refreshProfile = useCallback(() => {
     const epoch = ++savedEpoch.current;
     setProfileLoading(true);
-    return request<{ saved: Card[]; liked: Card[] }>(sessionId, "/api/profile")
-      .then(({ saved, liked }) => {
+    return request<{ saved: Card[]; liked: Card[]; levels: ProfileLevels; stats: ProfileStats }>(sessionId, "/api/profile")
+      .then(({ saved, liked, levels: nextLevels, stats: nextStats }) => {
         if (epoch !== savedEpoch.current) return;
         setSavedCards(saved);
         setLikedCards(liked);
+        setLevels(nextLevels);
+        setStats(nextStats);
         setProfileError(null);
       })
       .catch((cause) => {
@@ -592,6 +596,7 @@ export function Feed({
         {loading && !slides.length && <p className="loading-overlay">Зареждане…</p>}
 
         <a className="wordmark" href="/" aria-label="TechTok – начало"><img src="/icon-192.png" width="28" height="28" alt="" /></a>
+        <a className="interview-entry" href="/interview">Интервю</a>
         <div className="feed-switch">
           <button className={!topic ? "active" : ""} type="button" onClick={() => selectTopic(null)}>За теб</button>
           <button className={topic ? "active" : ""} type="button" onClick={openTopics}>{topicLabel}</button>
@@ -627,6 +632,8 @@ export function Feed({
           account={account}
           saved={savedCards}
           liked={likedCards}
+          levels={levels}
+          stats={stats}
           tab={profileTab}
           loading={profileLoading}
           error={profileError}

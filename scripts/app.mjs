@@ -134,13 +134,14 @@ process.on("SIGTERM", () => shutdown("SIGTERM", 0));
 try {
   await run("docker", ["compose", "up", "-d", "--wait", "db"]);
   await run(process.execPath, ["scripts/db.mjs", "migrate"]);
+  await run(process.execPath, ["scripts/db.mjs", "seed-interview"]);
 } catch (error) {
   console.error(error instanceof Error ? error.message : error);
   process.exit(1);
 }
 
 start(process.execPath, ["node_modules/next/dist/bin/next", "dev"], "web");
-start(process.execPath, ["--experimental-strip-types", "worker/fill.mts"], "worker");
+start(process.execPath, ["--experimental-strip-types", "worker/index.mts"], "worker");
 console.log("Site and library worker are starting. Ctrl+C stops both. The database stays up.");
 
 await new Promise((resolve) => {

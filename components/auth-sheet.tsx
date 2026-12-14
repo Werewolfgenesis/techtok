@@ -5,7 +5,7 @@ import type { AuthPending, AuthProvider } from "@/lib/types";
 import { AuthMethods, type AuthMode } from "./auth-methods";
 import { CloseIcon } from "./icons";
 
-export type AuthPromptKind = "save" | "feed" | "sign-up" | "sign-in";
+export type AuthPromptKind = "save" | "feed" | "sign-up" | "sign-in" | "interview";
 
 const promptCopy: Record<AuthPromptKind, { title: string; lead: string; mode: AuthMode }> = {
   save: {
@@ -27,6 +27,11 @@ const promptCopy: Record<AuthPromptKind, { title: string; lead: string; mode: Au
     title: "Вход в TechTok",
     lead: "Влез, за да заредиш запазените си карти и историята.",
     mode: "sign-in",
+  },
+  interview: {
+    title: "Влез за безплатното интервю",
+    lead: "Едно 5-минутно интервю с обратна връзка. След това избираш дали да продължиш.",
+    mode: "sign-up",
   },
 };
 

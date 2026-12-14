@@ -1,3 +1,5 @@
+import type { ProfileStats, ShownLevel, TopicLevel } from "./types";
+
 // Coefficients for the feed picker. Calibrate here, not in the queries.
 export const OPENING_SEEN = 4;
 export const OUTSIDE_EVERY = 4;
@@ -6,6 +8,10 @@ export const SKIP_STREAK = 3;
 export const SKILL_START = 1000;
 export const SKILL_K = 24;
 export const SKILL_SCALE = 400;
+export const LEVEL_MIN_OBSERVATIONS = 3;
+export const LEVEL_JUNIOR = 950;
+export const LEVEL_MID = 1050;
+export const LEVEL_SENIOR = 1150;
 export const TOPIC_CHOICE_WEIGHT = 3;
 export const FORMAT_ENGAGED_MIN = 2;
 
@@ -141,6 +147,135 @@ export function skillAfterResponse(
     rating: nextRating(current.rating, DIFFICULTY_RATING[action.difficulty], action.correct ? 1 : 0),
     observations: current.observations + 1,
   };
+}
+
+export function levelFor(skill: SkillState): ShownLevel {
+  if (skill.observations < LEVEL_MIN_OBSERVATIONS) {
+    return { kind: "calibrating", remaining: LEVEL_MIN_OBSERVATIONS - skill.observations };
+  }
+  if (skill.rating >= LEVEL_SENIOR) return { kind: "level", label: "Senior" };
+  if (skill.rating >= LEVEL_MID) return { kind: "level", label: "Mid" };
+  if (skill.rating >= LEVEL_JUNIOR) return { kind: "level", label: "Junior" };
+  return { kind: "level", label: "Начинаещ" };
+}
+
+export function overallLevel(skills: Record<string, SkillState>): ShownLevel {
+  const values = Object.values(skills);
+  const calibrated = values.filter((skill) => skill.observations >= LEVEL_MIN_OBSERVATIONS);
+  if (!calibrated.length) {
+    const remaining = values.reduce(
+      (gap, skill) => Math.min(gap, LEVEL_MIN_OBSERVATIONS - skill.observations),
+      LEVEL_MIN_OBSERVATIONS,
+    );
+    return { kind: "calibrating", remaining };
+  }
+  let weight = 0;
+  let total = 0;
+  for (const skill of calibrated) {
+    weight += skill.observations;
+    total += skill.rating * skill.observations;
+  }
+  return levelFor({ rating: total / weight, observations: LEVEL_MIN_OBSERVATIONS });
+}
+
+export function topicLevels(
+  skills: Record<string, SkillState>,
+  byTopic: ReadonlyMap<string, { answered: number; correct: number }>,
+): TopicLevel[] {
+  const names = new Set<string>([...Object.keys(skills), ...byTopic.keys()]);
+  const topics: TopicLevel[] = [];
+  for (const topic of names) {
+    const counts = byTopic.get(topic) ?? { answered: 0, correct: 0 };
+    const stored = skills[topic];
+    const skill = stored && stored.observations > 0
+      ? stored
+      : { rating: stored?.rating ?? SKILL_START, observations: counts.answered };
+    if (skill.observations <= 0 && counts.answered <= 0) continue;
+    topics.push({
+      topic,
+      level: levelFor(skill),
+      answered: counts.answered,
+      correct: counts.correct,
+    });
+  }
+  topics.sort((a, b) => {
+    const rank = (level: ShownLevel) => level.kind === "level" ? 0 : 1;
+    const levelDelta = rank(a.level) - rank(b.level);
+    if (levelDelta !== 0) return levelDelta;
+    if (a.answered !== b.answered) return b.answered - a.answered;
+    return a.topic.localeCompare(b.topic, "bg");
+  });
+  return topics;
+}
+
+export type AnswerBucket = {
+  topic: string;
+  difficulty: Difficulty;
+  answered: number;
+  correct: number;
+};
+
+export function summarizeStats(rows: readonly AnswerBucket[]) {
+  const byDifficulty: ProfileStats["byDifficulty"] = {
+    light: { answered: 0, correct: 0 },
+    moderate: { answered: 0, correct: 0 },
+    challenging: { answered: 0, correct: 0 },
+  };
+  const byTopic = new Map<string, { answered: number; correct: number }>();
+  let answered = 0;
+  let correct = 0;
+  for (const row of rows) {
+    answered += row.answered;
+    correct += row.correct;
+    byDifficulty[row.difficulty].answered += row.answered;
+    byDifficulty[row.difficulty].correct += row.correct;
+    const topic = byTopic.get(row.topic) ?? { answered: 0, correct: 0 };
+    topic.answered += row.answered;
+    topic.correct += row.correct;
+    byTopic.set(row.topic, topic);
+  }
+  return { answered, correct, byDifficulty, byTopic };
+}
+
+export function streakFrom(days: readonly string[], today: string) {
+  const todayNumber = dayNumber(today);
+  if (todayNumber === null) return { streak: 0, bestStreak: 0 };
+  const unique = [...new Set(days)]
+    .map(dayNumber)
+    .filter((day): day is number => day !== null && day <= todayNumber)
+    .sort((a, b) => a - b);
+  if (!unique.length) return { streak: 0, bestStreak: 0 };
+
+  let bestStreak = 1;
+  let run = 1;
+  for (let index = 1; index < unique.length; index += 1) {
+    run = unique[index] - unique[index - 1] === 1 ? run + 1 : 1;
+    if (run > bestStreak) bestStreak = run;
+  }
+
+  const last = unique[unique.length - 1];
+  if (last !== todayNumber && last !== todayNumber - 1) return { streak: 0, bestStreak };
+  let streak = 1;
+  for (let index = unique.length - 1; index > 0; index -= 1) {
+    if (unique[index] - unique[index - 1] !== 1) break;
+    streak += 1;
+  }
+  return { streak, bestStreak: Math.max(bestStreak, streak) };
+}
+
+export function sofiaToday(now = new Date()) {
+  return new Intl.DateTimeFormat("en-CA", {
+    timeZone: "Europe/Sofia",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+  }).format(now);
+}
+
+function dayNumber(iso: string) {
+  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(iso);
+  if (!match) return null;
+  return Date.UTC(Number(match[1]), Number(match[2]) - 1, Number(match[3])) / 86_400_000;
 }
 
 export function pickVariant(variants: FeedCandidate[], skill: SkillState | undefined, opening: boolean) {

@@ -2,8 +2,8 @@ import { readFile, readdir } from "node:fs/promises";
 import pg from "pg";
 
 const command = process.argv[2];
-if (!["migrate", "seed"].includes(command)) {
-  throw new Error("Usage: node scripts/db.mjs migrate|seed");
+if (!["migrate", "seed", "seed-interview"].includes(command)) {
+  throw new Error("Usage: node scripts/db.mjs migrate|seed|seed-interview");
 }
 if (!process.env.DATABASE_URL) {
   throw new Error("Copy .env.example to .env.local or set DATABASE_URL.");
@@ -27,8 +27,11 @@ try {
       await db.query("INSERT INTO schema_migrations (filename) VALUES ($1)", [file]);
       console.log(`Applied ${file}`);
     }
-  } else {
+  } else if (command === "seed") {
     await db.query(await readFile(new URL("../db/seed.sql", import.meta.url), "utf8"));
+    await db.query(await readFile(new URL("../db/interview-seed.sql", import.meta.url), "utf8"));
+  } else {
+    await db.query(await readFile(new URL("../db/interview-seed.sql", import.meta.url), "utf8"));
   }
   await db.query("COMMIT");
   console.log(`Database ${command} complete.`);
