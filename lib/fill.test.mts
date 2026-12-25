@@ -9,15 +9,18 @@ import {
   embeddingDocument,
   gapMatches,
   harder,
+  MAX_NEEDS_PER_SESSION,
   needKey,
   normalize,
   openedAccounts,
+  pickExhaustionNeeds,
   publishShape,
   readOption,
   readVerdict,
   validateCandidate,
   vectorLiteral,
   type CatalogSignal,
+  type ExhaustionSeen,
   type StructuredCard,
 } from "./fill.ts";
 
@@ -33,6 +36,18 @@ function signal(fields: Partial<CatalogSignal> & Pick<CatalogSignal, "id" | "kin
     difficulty: "moderate",
     correct: null,
     parent: null,
+    ...fields,
+  };
+}
+
+function exhaustionSeen(fields: Partial<ExhaustionSeen> & Pick<ExhaustionSeen, "cardId">): ExhaustionSeen {
+  return {
+    topic: "Плащания",
+    principle,
+    difficulty: "moderate",
+    wrong: false,
+    saved: false,
+    seenAt: 0,
     ...fields,
   };
 }
@@ -130,6 +145,35 @@ test("one session with two strong signals and a short stock enqueues alone", () 
   }), false);
 });
 
+test("exhaustion fill ranks a wrong answer, then a save, then the latest card", () => {
+  const session = { sessionId: "session", accountId: "account-1" };
+  const seen: ExhaustionSeen[] = [
+    exhaustionSeen({ cardId: "recent", principle: "Скорошен принцип", seenAt: 30 }),
+    exhaustionSeen({ cardId: "saved", principle: "Запазен принцип", saved: true, seenAt: 10 }),
+    exhaustionSeen({ cardId: "wrong", principle: "Грешен принцип", wrong: true, seenAt: 5 }),
+    exhaustionSeen({ cardId: "older", principle: "По-стар принцип", seenAt: 1 }),
+  ];
+  assert.deepEqual(pickExhaustionNeeds(seen, { overall: 3, topics: { Плащания: 3 } }, session), []);
+  const needs = pickExhaustionNeeds(seen, { overall: 2, topics: { Плащания: 4 } }, session);
+  assert.equal(needs.length, MAX_NEEDS_PER_SESSION);
+  assert.deepEqual(needs.map((need) => need.sourceCardId), ["wrong", "saved"]);
+  assert.equal(needs[0].kind, "same_principle");
+  assert.equal(needs[0].difficulty, "moderate");
+  assert.equal(needs[0].key, needKey("Плащания", "Грешен принцип", "moderate", "same_principle"));
+});
+
+test("a short topic fills from that topic even when the whole feed still has cards", () => {
+  const session = { sessionId: "session", accountId: null };
+  const seen: ExhaustionSeen[] = [
+    exhaustionSeen({ cardId: "pay", topic: "Плащания", principle: "Плащане", seenAt: 2 }),
+    exhaustionSeen({ cardId: "java", topic: "Java", principle: "Java принцип", difficulty: "light", seenAt: 9 }),
+  ];
+  const needs = pickExhaustionNeeds(seen, { overall: 8, topics: { Плащания: 1, Java: 6 } }, session);
+  assert.equal(needs.length, 1);
+  assert.equal(needs[0].sourceCardId, "pay");
+  assert.equal(needs[0].topic, "Плащания");
+});
+
 test("the same account in two sessions counts once", () => {
   const needs = collectOpenNeeds([
     signal({ id: "a", kind: "answer", correct: false, sessionId: "s1", accountId: "account-1" }),
@@ -165,9 +209,10 @@ test("publish shape keeps a deeper need on the follow-up chain", () => {
   const base = structured();
   assert.equal(publishShape("same_principle", "duplicate"), "reject");
   assert.equal(publishShape("same_principle", "variant"), "variant");
-  assert.equal(publishShape("same_principle", "follow_up"), "follow_up");
+  assert.equal(publishShape("same_principle", "follow_up"), "feed_card");
   assert.equal(publishShape("same_principle", "distinct"), "feed_card");
   assert.equal(publishShape("deeper", "same_principle"), "follow_up");
+  assert.equal(publishShape("deeper", "follow_up"), "follow_up");
   assert.equal(chooseNeighbor([
     { cardId: "a", relation: "same_principle" },
     { cardId: "b", relation: "duplicate" },
@@ -204,6 +249,12 @@ test("candidate validation accepts a Bulgarian card and rejects a copy of the ga
       difficulty: "challenging",
       format: "question",
     })?.includes("challenging"), true);
+    assert.equal(gapMatches({ ...parsed.card, principle: `${principle}.` }, {
+      topic: "Плащания",
+      principle,
+      difficulty: "moderate",
+      format: "question",
+    }), null);
   }
   assert.equal(harder("light"), "moderate");
   assert.equal(harder("challenging"), "challenging");

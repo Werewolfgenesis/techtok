@@ -21,15 +21,30 @@ type CardSlide = {
 
 type Slide = CardSlide | { type: "end"; key: "end" };
 
+type FeedSnapshot = {
+  slides: Slide[];
+  topic: string | null;
+  activeIndex: number;
+  suggestion: { topic: string } | null;
+};
+
 const answerPromptCount = 3;
+const endPollMs = 15_000;
 let reportedAuthError = false;
 
-function feedPath(topic: string | null, exclude: Iterable<string>) {
+function feedPath(topic: string | null, exclude: Iterable<string>, replay = false) {
   const params = new URLSearchParams();
   if (topic) params.set("topic", topic);
+  if (replay) params.set("replay", "1");
   for (const id of exclude) params.append("exclude", id);
   const query = params.toString();
   return query ? `/api/feed?${query}` : "/api/feed";
+}
+
+function excludeIds(slides: Slide[], seen: Iterable<string>) {
+  const exclude = new Set(seen);
+  for (const slide of slides) if (slide.type === "card") exclude.add(slide.card.cardId);
+  return exclude;
 }
 
 export function Feed({
@@ -43,7 +58,7 @@ export function Feed({
   appleEnabled,
   authError = false,
 }: {
-  firstCard: Card;
+  firstCard: Card | null;
   firstSource: Source;
   sessionId: string;
   account: AccountProfile | null;
@@ -53,16 +68,18 @@ export function Feed({
   appleEnabled: boolean;
   authError?: boolean;
 }) {
-  const [slides, setSlides] = useState<Slide[]>([{
+  const [slides, setSlides] = useState<Slide[]>(firstCard ? [{
     type: "card",
     key: `initial-${firstCard.versionId}`,
     card: firstCard,
     source: firstSource,
     presentation: initialPresentation,
-  }]);
+  }] : [{ type: "end", key: "end" }]);
   const [activeIndex, setActiveIndex] = useState(0);
   const [topic, setTopic] = useState<string | null>(null);
   const [suggestion, setSuggestion] = useState<{ topic: string } | null>(null);
+  const [canGoBack, setCanGoBack] = useState(false);
+  const [replaying, setReplaying] = useState(false);
   const [topics, setTopics] = useState(initialTopics);
   const [sheet, setSheet] = useState<"topics" | "profile" | null>(null);
   const [profileTab, setProfileTab] = useState<"save" | "like">("save");
@@ -95,6 +112,9 @@ export function Feed({
   const authPromptRef = useRef(authPrompt);
   const pendingFeedCard = useRef<Card | null>(null);
   const returnCard = useRef<Card | null>(null);
+  const snapshotRef = useRef<FeedSnapshot | null>(null);
+  const replayingRef = useRef(false);
+  replayingRef.current = replaying;
   slidesRef.current = slides;
   activeRef.current = activeIndex;
   authPromptRef.current = authPrompt;
@@ -150,7 +170,7 @@ export function Feed({
       window.sessionStorage.removeItem("techtok-return");
       return;
     }
-    if (stored.pathname !== window.location.pathname || !stored.cardId || stored.cardId === firstCard.cardId) {
+    if (stored.pathname !== window.location.pathname || !stored.cardId || stored.cardId === firstCard?.cardId) {
       window.sessionStorage.removeItem("techtok-return");
       return;
     }
@@ -179,7 +199,7 @@ export function Feed({
     return () => {
       ignore = true;
     };
-  }, [firstCard.cardId, sessionId]);
+  }, [firstCard?.cardId, sessionId]);
 
   useEffect(() => {
     const root = scroller.current;
@@ -219,15 +239,14 @@ export function Feed({
     const cards = slides.filter((slide) => slide.type === "card");
     if (!cards.length || activeIndex < slides.length - 2) return;
 
-    const exclude = new Set(seenRef.current);
-    for (const slide of slides) if (slide.type === "card") exclude.add(slide.card.cardId);
-    const key = `${feedEpoch.current}|${topic ?? ""}|${[...exclude].sort().join(",")}`;
+    const exclude = excludeIds(slides, seenRef.current);
+    const key = `${feedEpoch.current}|${topic ?? ""}|${replaying ? "replay" : ""}|${[...exclude].sort().join(",")}`;
     if (fetchedKey.current === key) return;
     fetchedKey.current = key;
     const epoch = feedEpoch.current;
     let ignore = false;
 
-    void request<FeedPage>(sessionId, feedPath(topic, exclude))
+    void request<FeedPage>(sessionId, feedPath(topic, exclude, replaying))
       .then(({ cards: nextCards, suggestion: nextSuggestion }) => {
         if (ignore || epoch !== feedEpoch.current) return;
         if (!nextCards.length) {
@@ -255,7 +274,7 @@ export function Feed({
       ignore = true;
       if (fetchedKey.current === key) fetchedKey.current = null;
     };
-  }, [activeIndex, loading, sessionId, showToast, slides, topic]);
+  }, [activeIndex, loading, replaying, sessionId, showToast, slides, topic]);
 
   function toSlide(card: Card, source: Source): CardSlide {
     const presentation = nextPresentation.current++;
@@ -276,6 +295,33 @@ export function Feed({
     scrollTo(next);
   }
 
+  function rememberSnapshot() {
+    if (!slidesRef.current.some((slide) => slide.type === "card")) return;
+    snapshotRef.current = {
+      slides: slidesRef.current,
+      topic,
+      activeIndex: activeRef.current,
+      suggestion,
+    };
+    setCanGoBack(true);
+  }
+
+  function restoreSnapshot() {
+    const snapshot = snapshotRef.current;
+    if (!snapshot) return;
+    snapshotRef.current = null;
+    setCanGoBack(false);
+    setReplaying(false);
+    feedEpoch.current += 1;
+    fetchedKey.current = null;
+    setTopic(snapshot.topic);
+    setSuggestion(snapshot.suggestion);
+    setSlides(snapshot.slides);
+    setActiveIndex(snapshot.activeIndex);
+    pendingScroll.current = { index: snapshot.activeIndex, smooth: false };
+    setLoading(false);
+  }
+
   function selectTopic(nextTopic: string | null, force = false) {
     setSheet(null);
     if (!force && nextTopic === topic) return;
@@ -285,8 +331,10 @@ export function Feed({
         body: JSON.stringify({ topic: nextTopic }),
       }).catch(() => {});
     }
+    rememberSnapshot();
     const epoch = ++feedEpoch.current;
     fetchedKey.current = null;
+    setReplaying(false);
     setTopic(nextTopic);
     setLoading(true);
     setSlides([]);
@@ -296,7 +344,44 @@ export function Feed({
       .then(({ cards, suggestion: nextSuggestion }) => {
         if (epoch !== feedEpoch.current) return;
         setSuggestion(cards.length ? null : nextSuggestion);
-        setSlides(cards.length ? cards.map((card) => toSlide(card, "feed")) : [{ type: "end", key: "end" }]);
+        if (cards.length) {
+          snapshotRef.current = null;
+          setCanGoBack(false);
+          setSlides(cards.map((card) => toSlide(card, "feed")));
+          return;
+        }
+        setSlides([{ type: "end", key: "end" }]);
+      })
+      .catch((cause) => {
+        if (epoch !== feedEpoch.current) return;
+        showToast(message(cause), { retry: true });
+        setSlides([{ type: "end", key: "end" }]);
+      })
+      .finally(() => {
+        if (epoch === feedEpoch.current) setLoading(false);
+      });
+  }
+
+  function startReplay() {
+    const epoch = ++feedEpoch.current;
+    fetchedKey.current = null;
+    seenRef.current = new Set();
+    setReplaying(true);
+    setLoading(true);
+    setSlides([]);
+    setActiveIndex(0);
+    pendingScroll.current = { index: 0, smooth: false };
+    void request<FeedPage>(sessionId, feedPath(topic, [], true))
+      .then(({ cards, suggestion: nextSuggestion }) => {
+        if (epoch !== feedEpoch.current) return;
+        setSuggestion(cards.length ? null : nextSuggestion);
+        if (cards.length) {
+          snapshotRef.current = null;
+          setCanGoBack(false);
+          setSlides(cards.map((card) => toSlide(card, "feed")));
+          return;
+        }
+        setSlides([{ type: "end", key: "end" }]);
       })
       .catch((cause) => {
         if (epoch !== feedEpoch.current) return;
@@ -537,11 +622,55 @@ export function Feed({
     fetchedKey.current = null;
     setToast(null);
     if (!slidesRef.current.some((slide) => slide.type === "card")) {
-      selectTopic(topic, true);
+      if (replayingRef.current) startReplay();
+      else selectTopic(topic, true);
       return;
     }
     setSlides((current) => current.filter((slide) => slide.type !== "end"));
   }
+
+  useEffect(() => {
+    const onEnd = slides[activeIndex]?.type === "end";
+    if (!onEnd || loading) return;
+
+    let cancelled = false;
+    const poll = () => {
+      if (cancelled || document.hidden) return;
+      const exclude = excludeIds(slidesRef.current, seenRef.current);
+      const epoch = feedEpoch.current;
+      void request<FeedPage>(sessionId, feedPath(topic, exclude, replayingRef.current))
+        .then(({ cards: nextCards }) => {
+          if (cancelled || epoch !== feedEpoch.current || !nextCards.length) return;
+          const kept = slidesRef.current.filter((slide) => slide.type !== "end");
+          const owned = new Set(kept.flatMap((slide) => slide.type === "card" ? [slide.card.cardId] : []));
+          const additions = nextCards.filter((card) => !owned.has(card.cardId)).map((card) => toSlide(card, "feed"));
+          if (!additions.length) return;
+          setSuggestion(null);
+          snapshotRef.current = null;
+          setCanGoBack(false);
+          setSlides((current) => {
+            const live = current.filter((slide) => slide.type !== "end");
+            const ids = new Set(live.flatMap((slide) => slide.type === "card" ? [slide.card.cardId] : []));
+            const unique = additions.filter((slide) => !ids.has(slide.card.cardId));
+            if (!unique.length) return current;
+            return [...live, ...unique];
+          });
+          showToast("Има нови карти");
+        })
+        .catch(() => {});
+    };
+
+    const timer = window.setInterval(poll, endPollMs);
+    const onVisible = () => {
+      if (!document.hidden) poll();
+    };
+    document.addEventListener("visibilitychange", onVisible);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+      document.removeEventListener("visibilitychange", onVisible);
+    };
+  }, [activeIndex, loading, sessionId, showToast, slides, topic]);
 
   const topicLabel = topic ?? "Теми";
   const homeActive = !topic && sheet === null;
@@ -555,17 +684,29 @@ export function Feed({
             <section className="snap end-slide" data-index={index} key="end">
               <h1 tabIndex={-1}>{topic ? "Няма повече карти по темата" : "Стигна края на лентата"}</h1>
               <p>{topic ? `Видя наличните карти за „${topic}“.` : "Видя всички карти в тази сесия."}</p>
+              <p>Подготвяме нови карти…</p>
+              {canGoBack && (
+                <button className="restart" type="button" onClick={restoreSnapshot}>
+                  Назад
+                </button>
+              )}
+              <button className={canGoBack ? "restart ghost" : "restart"} type="button" onClick={startReplay}>
+                Повтори видените
+              </button>
               {topic && suggestion && (
                 <button className="restart" type="button" onClick={() => selectTopic(suggestion.topic)}>
                   Продължи с {suggestion.topic}
                 </button>
               )}
               {topic && (
-                <button className={suggestion ? "restart ghost" : "restart"} type="button" onClick={() => selectTopic(null)}>
+                <button className="restart ghost" type="button" onClick={() => {
+                  if (canGoBack && snapshotRef.current?.topic === null) restoreSnapshot();
+                  else selectTopic(null);
+                }}>
                   Към всички теми
                 </button>
               )}
-              <a className="restart ghost" href="/?new=1">Започни нова сесия</a>
+              {!account && <a className="restart ghost" href="/?new=1">Започни нова сесия</a>}
             </section>
           ) : (
             <div className="snap" data-index={index} data-card-id={slide.card.cardId} key={slide.key}>
@@ -603,7 +744,12 @@ export function Feed({
         </div>
 
         <nav className="dock" aria-label="Навигация">
-          <button className={`dock-button${homeActive ? " active" : ""}`} type="button" onClick={() => { setPreview(null); if (topic) selectTopic(null); else { setSheet(null); scrollTo(0, false); } }}>
+          <button className={`dock-button${homeActive ? " active" : ""}`} type="button" onClick={() => {
+            setPreview(null);
+            if (canGoBack && snapshotRef.current?.topic === null) restoreSnapshot();
+            else if (topic) selectTopic(null);
+            else { setSheet(null); scrollTo(0, false); }
+          }}>
             <FeedIcon />
             <span>Лента</span>
           </button>

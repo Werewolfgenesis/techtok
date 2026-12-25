@@ -15,6 +15,7 @@ import {
 } from "../lib/fill.ts";
 import {
   claimFillRequest,
+  enqueueExhaustionRequests,
   enqueueFillRequests,
   loadFamily,
   loadNearest,
@@ -33,6 +34,7 @@ export async function tick() {
   const db = database();
   await reclaimStale(db);
   await enqueueFillRequests(db);
+  await enqueueExhaustionRequests(db);
   if (!hasModelKey()) return "paused" as const;
   const job = await claimFillRequest(db);
   if (!job) return "idle" as const;

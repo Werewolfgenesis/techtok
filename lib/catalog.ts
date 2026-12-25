@@ -34,9 +34,14 @@ function present(card: Card): Card {
   return { ...card, likeCount: Number(card.likeCount), saveCount: Number(card.saveCount) };
 }
 
-export async function getFeed(sessionId: string | null, exclude: string[] = [], topic: string | null = null): Promise<FeedPage> {
+export async function getFeed(
+  sessionId: string | null,
+  exclude: string[] = [],
+  topic: string | null = null,
+  replay = false,
+): Promise<FeedPage> {
   const [candidates, context, queued] = await Promise.all([
-    loadCandidates(sessionId, exclude),
+    loadCandidates(sessionId, exclude, replay),
     loadFeedContext(sessionId),
     loadQueued(exclude),
   ]);

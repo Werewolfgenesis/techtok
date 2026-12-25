@@ -39,7 +39,7 @@ function isSignal(value: string): value is SignalKind {
     || value === "share" || value === "answer" || value === "reveal";
 }
 
-export async function loadCandidates(sessionId: string | null, exclude: string[]) {
+export async function loadCandidates(sessionId: string | null, exclude: string[], replay = false) {
   const { rows } = await database().query<{
     cardId: string;
     versionId: string;
@@ -54,13 +54,13 @@ export async function loadCandidates(sessionId: string | null, exclude: string[]
     FROM cards c
     JOIN current_card_versions v ON v.card_id = c.id
     WHERE c.feed_position IS NOT NULL
-      AND ($1::uuid IS NULL OR NOT EXISTS (
+      AND ($3::boolean OR $1::uuid IS NULL OR NOT EXISTS (
         SELECT 1 FROM impressions i
         JOIN card_versions seen ON seen.id = i.version_id
         WHERE i.session_id = $1 AND seen.card_id = c.id
       ))
       AND NOT (c.id = ANY($2::uuid[]))
-  `, [sessionId, exclude]);
+  `, [sessionId, exclude, replay]);
   const candidates: FeedCandidate[] = [];
   for (const row of rows) {
     if (!isFormat(row.format) || !isVariant(row.variant) || !isDifficulty(row.difficulty)) continue;

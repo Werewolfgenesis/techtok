@@ -1,16 +1,20 @@
 import type { QueryResult, QueryResultRow } from "pg";
 import {
   ACTIVE_STATUSES,
+  EXHAUSTION_ACTIVE_HOURS,
   FILL_WINDOW_DAYS,
+  MAX_ACTIVE_FILLS,
   STALE_MINUTES,
   collectOpenNeeds,
   decideFill,
   isDifficulty,
   openedAccounts,
+  pickExhaustionNeeds,
   vectorLiteral,
   type CardCandidate,
   type CatalogSignal,
   type Difficulty,
+  type ExhaustionSeen,
   type Format,
   type NeedKind,
   type SessionNeed,
@@ -103,6 +107,31 @@ export async function enqueueFillRequests(db: Sql = database()) {
     const created = await insertRequest(db, sample, sourceCardId);
     const requestId = created ?? await findActive(db, sample.key);
     if (requestId) await attach(db, requestId, signalIds);
+  }
+}
+
+export async function enqueueExhaustionRequests(db: Sql = database()) {
+  if (await countActiveFills(db) >= MAX_ACTIVE_FILLS) return;
+
+  const { rows: sessions } = await db.query<{ sessionId: string; accountId: string | null }>(`
+    SELECT DISTINCT i.session_id AS "sessionId",
+      COALESCE(g.account_id, g.merged_into_account_id) AS "accountId"
+    FROM impressions i
+    JOIN guest_sessions g ON g.id = i.session_id
+    WHERE i.seen_at > now() - make_interval(hours => $1)
+  `, [EXHAUSTION_ACTIVE_HOURS]);
+
+  for (const session of sessions) {
+    if (await countActiveFills(db) >= MAX_ACTIVE_FILLS) return;
+    const seen = await loadExhaustionSeen(db, session.sessionId);
+    if (!seen.length) continue;
+    const unseen = await countUnseenByScope(db, session.sessionId, [...new Set(seen.map((card) => card.topic))]);
+    const needs = pickExhaustionNeeds(seen, unseen, session);
+    for (const need of needs) {
+      if (await countActiveFills(db) >= MAX_ACTIVE_FILLS) return;
+      if (await findActive(db, need.key)) continue;
+      await insertRequest(db, need, need.sourceCardId);
+    }
   }
 }
 
@@ -445,6 +474,81 @@ async function countUnseen(
     scope.accountId ?? null,
   ]);
   return Number(rows[0].unseen);
+}
+
+async function countActiveFills(db: Sql) {
+  const { rows } = await db.query<{ count: number }>(`
+    SELECT COUNT(*)::int AS count FROM fill_requests WHERE status = ANY($1::text[])
+  `, [ACTIVE_STATUSES]);
+  return Number(rows[0]?.count ?? 0);
+}
+
+async function loadExhaustionSeen(db: Sql, sessionId: string): Promise<ExhaustionSeen[]> {
+  const { rows } = await db.query<{
+    cardId: string;
+    topic: string;
+    principle: string;
+    difficulty: string;
+    wrong: boolean;
+    saved: boolean;
+    seenAt: Date;
+  }>(`
+    SELECT c.id AS "cardId", v.topic, c.principle, v.difficulty,
+      COALESCE(BOOL_OR(r.kind = 'answer' AND r.is_correct = false), false) AS wrong,
+      COALESCE(BOOL_OR(rx.kind = 'save' AND rx.active), false) AS saved,
+      MAX(i.seen_at) AS "seenAt"
+    FROM impressions i
+    JOIN card_versions seen ON seen.id = i.version_id
+    JOIN cards c ON c.id = seen.card_id
+    JOIN LATERAL (
+      SELECT topic, difficulty FROM current_card_versions cv
+      WHERE cv.card_id = c.id
+      ORDER BY cv.variant
+      LIMIT 1
+    ) v ON true
+    LEFT JOIN responses r ON r.impression_id = i.id
+    LEFT JOIN card_reactions rx ON rx.session_id = i.session_id AND rx.version_id = i.version_id
+    WHERE i.session_id = $1 AND c.principle IS NOT NULL
+    GROUP BY c.id, v.topic, c.principle, v.difficulty
+  `, [sessionId]);
+
+  const seen: ExhaustionSeen[] = [];
+  for (const row of rows) {
+    if (!isDifficulty(row.difficulty) || !row.principle) continue;
+    seen.push({
+      cardId: row.cardId,
+      topic: row.topic,
+      principle: row.principle,
+      difficulty: row.difficulty,
+      wrong: Boolean(row.wrong),
+      saved: Boolean(row.saved),
+      seenAt: new Date(row.seenAt).getTime(),
+    });
+  }
+  return seen;
+}
+
+async function countUnseenByScope(db: Sql, sessionId: string, topics: string[]) {
+  const overall = await countUnseenFeed(db, sessionId, null);
+  const byTopic: Record<string, number> = {};
+  for (const topic of topics) byTopic[topic] = await countUnseenFeed(db, sessionId, topic);
+  return { overall, topics: byTopic };
+}
+
+async function countUnseenFeed(db: Sql, sessionId: string, topic: string | null) {
+  const { rows } = await db.query<{ unseen: number }>(`
+    SELECT COUNT(DISTINCT c.id)::int AS unseen
+    FROM cards c
+    JOIN current_card_versions v ON v.card_id = c.id
+    WHERE c.feed_position IS NOT NULL
+      AND ($2::text IS NULL OR v.topic = $2)
+      AND NOT EXISTS (
+        SELECT 1 FROM impressions i
+        JOIN card_versions seen ON seen.id = i.version_id
+        WHERE i.session_id = $1 AND seen.card_id = c.id
+      )
+  `, [sessionId, topic]);
+  return Number(rows[0]?.unseen ?? 0);
 }
 
 async function findActive(db: Sql, key: string) {

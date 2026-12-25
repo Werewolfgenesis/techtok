@@ -7,6 +7,10 @@ export const NEAR_COSINE = 0.82;
 export const EMBEDDING_DIM = 768;
 export const FILL_POLL_MS = 4000;
 export const STALE_MINUTES = 15;
+export const EXHAUSTION_UNSEEN = 3;
+export const EXHAUSTION_ACTIVE_HOURS = 2;
+export const MAX_ACTIVE_FILLS = 3;
+export const MAX_NEEDS_PER_SESSION = 2;
 
 export const ACTIVE_STATUSES = [
   "queued",
@@ -60,6 +64,21 @@ export type SessionNeed = {
   opened: boolean;
 };
 
+export type ExhaustionSeen = {
+  cardId: string;
+  topic: string;
+  principle: string;
+  difficulty: Difficulty;
+  wrong: boolean;
+  saved: boolean;
+  seenAt: number;
+};
+
+export type UnseenByScope = {
+  overall: number;
+  topics: Record<string, number>;
+};
+
 export type StructuredCard = {
   cardId: string;
   principle: string;
@@ -97,7 +116,7 @@ export function harder(difficulty: Difficulty): Difficulty {
 }
 
 export function sameText(left: string, right: string) {
-  const fold = (value: string) => value.trim().toLocaleLowerCase("bg").replace(/\s+/g, " ");
+  const fold = (value: string) => value.trim().toLocaleLowerCase("bg").replace(/\s+/g, " ").replace(/[.!?]+$/g, "");
   return fold(left) === fold(right);
 }
 
@@ -221,6 +240,51 @@ export function decideFill(input: {
   return input.sessions.some((session) => session.strong >= STRONG_REPEAT && session.unseen < MIN_UNSEEN);
 }
 
+export function pickExhaustionNeeds(
+  seen: readonly ExhaustionSeen[],
+  unseenByScope: UnseenByScope,
+  session: { sessionId: string; accountId: string | null },
+): SessionNeed[] {
+  const shortOverall = unseenByScope.overall < EXHAUSTION_UNSEEN;
+  const shortTopics = new Set(
+    Object.entries(unseenByScope.topics)
+      .filter(([, unseen]) => unseen < EXHAUSTION_UNSEEN)
+      .map(([topic]) => topic),
+  );
+  if (!shortOverall && shortTopics.size === 0) return [];
+
+  const ranked = [...seen]
+    .filter((card) => card.principle && (shortOverall || shortTopics.has(card.topic)))
+    .sort((left, right) => {
+      if (left.wrong !== right.wrong) return left.wrong ? -1 : 1;
+      if (left.saved !== right.saved) return left.saved ? -1 : 1;
+      return right.seenAt - left.seenAt;
+    });
+
+  const needs: SessionNeed[] = [];
+  const keys = new Set<string>();
+  for (const card of ranked) {
+    const key = needKey(card.topic, card.principle, card.difficulty, "same_principle");
+    if (keys.has(key)) continue;
+    keys.add(key);
+    needs.push({
+      key,
+      topic: card.topic,
+      principle: card.principle,
+      difficulty: card.difficulty,
+      kind: "same_principle",
+      sourceCardId: card.cardId,
+      sessionId: session.sessionId,
+      accountId: session.accountId,
+      signalIds: [],
+      strong: 0,
+      opened: false,
+    });
+    if (needs.length >= MAX_NEEDS_PER_SESSION) break;
+  }
+  return needs;
+}
+
 export function classifyNeighbor(candidate: StructuredCard, nearest: StructuredCard): NeighborRelation {
   const samePrinciple = sameText(candidate.principle, nearest.principle);
   const sameDecision = sameText(candidate.testedDecision, nearest.testedDecision);
@@ -268,7 +332,7 @@ export function resolveRelation(input: {
 export function publishShape(need: NeedKind, relation: NeighborRelation): "reject" | "variant" | "follow_up" | "feed_card" {
   if (relation === "duplicate") return "reject";
   if (relation === "variant") return "variant";
-  if (relation === "follow_up" || need === "deeper") return "follow_up";
+  if (need === "deeper") return "follow_up";
   return "feed_card";
 }
 

@@ -10,10 +10,7 @@ export default async function HomePage({ searchParams }: PageProps<"/">) {
   const { new: fresh, auth } = await searchParams;
   const { sessionId, account } = await resolveViewer(fresh === "1");
   const [{ cards }, topics] = await Promise.all([getFeed(sessionId), getTopics()]);
-  const firstCard = cards[0];
-  if (!firstCard) {
-    return <main className="empty-page"><h1>Лентата още е празна</h1><p>Провери отново по-късно.</p></main>;
-  }
+  const firstCard = cards[0] ?? null;
 
   return (
     <Feed

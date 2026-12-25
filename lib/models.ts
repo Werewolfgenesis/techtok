@@ -26,7 +26,7 @@ export type ModelPart =
   | { inlineData: { mimeType: string; data: string } };
 
 export function modelNames() {
-  const flash = process.env.GEMINI_GENERATOR_MODEL || "gemini-3.8-flash";
+  const flash = process.env.GEMINI_GENERATOR_MODEL || "gemini-3.5-flash-lite";
   return {
     generator: flash,
     reviewer: process.env.GEMINI_REVIEWER_MODEL || flash,
